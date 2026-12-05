@@ -441,9 +441,14 @@ def BIP360_tests(fixture_path: Optional[str] = None) -> int:
 if __name__ == "__main__":
     import sys
 
-    failures = BIP360_tests()
-    pqc = os.path.join(default_fixtures_dir(), "p2mr_pqc_construction.json")
-    if os.path.isfile(pqc):
-        print("\n--- p2mr_pqc_construction.json ---")
-        failures += BIP360_tests(pqc)
+    failures = 0
+    if len(sys.argv) > 1:
+        for path in sys.argv[1:]:
+            print(f"\n--- {path} ---")
+            failures += BIP360_tests(path)
+    else:
+        for name in ("p2mr_construction.json", "p2mr_pqc_construction.json"):
+            path = os.path.join(default_fixtures_dir(), name)
+            print(f"\n--- {name} ---")
+            failures += BIP360_tests(path)
     sys.exit(1 if failures else 0)

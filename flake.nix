@@ -1,10 +1,9 @@
 {
-  description = "libbitcoinpqc-bindings — Rust/Python/Node/WASM bindings for libbitcoinpqc";
+  description = "libbitcoinpqc-bindings: Rust/Python/Node/WASM bindings for libbitcoinpqc";
 
   inputs = {
-    # Compose the C library flake. Rev must match the libbitcoinpqc submodule
-    # gitlink (git submodule status libbitcoinpqc); flake.lock pins for CI.
-    libbitcoinpqc.url = "github:cryptoquick/libbitcoinpqc/053e954534b13c1dbdc8ef4f9ae4d93bb301bab6";
+    # Published C library commit from the Operator.
+    libbitcoinpqc.url = "github:cryptoquick/libbitcoinpqc/b092a8cc9412f4c542d814f01ef7d637705e2aac";
 
     # Nightly toolchain for cargo-fuzz (requires -Zsanitizer=address).
     fenix = {
@@ -12,8 +11,26 @@
       inputs.nixpkgs.follows = "libbitcoinpqc/nixpkgs";
     };
 
-    # NodeJS binding.gyp pins v0.7.1 (see nodejs/scripts/sync-c-sources.sh).
+    # rustc 1.100.1 matching rust-toolchain.toml.
+    # Overlay rev is oxalica HEAD 2026-12-04; still ships
+    # manifests/stable/1.100.1.nix.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay/1928353e39033deab9c4e158c48ece41258878ce";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
+    # Node sync copies SECP256K1_SRC (nodejs/scripts/sync-c-sources.sh).
+    # Master commit, not the branch name and not the v0.7.1 tag.
+    # Hash: /tmp/libbitcoinpqc-secp-pin.txt
     secp256k1-nodejs = {
+      url = "git+https://github.com/bitcoin-core/secp256k1?rev=48305687ffb17d1785f213113487ab2c8aeb37d8";
+      flake = false;
+    };
+
+    # wasm/vendor/secp256k1 is gitignored. cargo wasm checks copy this v0.7.1
+    # snapshot (build.rs SECP256K1_COMMIT). Not secp256k1-nodejs 48305687.
+    # GitHub fetch so CI does not need a laptop path.
+    secp256k1-wasm = {
       url = "git+https://github.com/bitcoin-core/secp256k1?rev=1a53f4961f337b4d166c25fce72ef0dc88806618";
       flake = false;
     };
@@ -28,7 +45,9 @@
     self,
     libbitcoinpqc,
     fenix,
+    rust-overlay,
     secp256k1-nodejs,
+    secp256k1-wasm,
     nixpkgs,
     flake-parts,
     systems,
@@ -45,16 +64,27 @@
       }: let
         inherit (pkgs) lib;
 
+        pkgsRust = import nixpkgs {
+          inherit system;
+          overlays = [rust-overlay.overlays.default];
+        };
+        # rust-toolchain.toml is gitignored; pin 1.100.1 here so eval does not
+        # depend on that untracked file.
+        rustToolchain = pkgsRust.rust-bin.stable."1.100.1".default.override {
+          extensions = ["rust-src" "clippy" "rustfmt"];
+          targets = ["wasm32-unknown-unknown"];
+        };
+        rustPlatform = pkgsRust.makeRustPlatform {
+          cargo = rustToolchain;
+          rustc = rustToolchain;
+        };
+
         libbitcoinpqcDrv = libbitcoinpqc.packages.${system}.libbitcoinpqc;
         upstreamChecks = libbitcoinpqc.checks.${system};
 
-        # Full C tree for Node sync (submodule gitlink may be absent from builtins.path).
-        libbitcoinpqcSrc = builtins.fetchTree {
-          type = "github";
-          owner = "cryptoquick";
-          repo = "libbitcoinpqc";
-          rev = "053e954534b13c1dbdc8ef4f9ae4d93bb301bab6";
-        };
+        # Full C tree for Node sync. Path input, not builtins.path on the parent
+        # (a submodule gitlink may be absent from that copy).
+        libbitcoinpqcSrc = libbitcoinpqc.outPath;
 
         nightlyToolchain = fenix.packages.${system}.latest.withComponents [
           "cargo"
@@ -70,6 +100,28 @@
           "key_parsing"
           "signature_parsing"
         ];
+
+        # wasm/vendor/secp256k1 is gitignored, so the flake git source omits it.
+        # This is the v0.7.1 snapshot (not secp256k1-nodejs 48305687). GitHub
+        # fetch so CI does not need a laptop path.
+        secp256k1WasmVendor = secp256k1-wasm;
+        # Place the snapshot where build.rs looks. No git, no network clone.
+        installWasmSecp = ''
+          rm -rf wasm/vendor/secp256k1
+          mkdir -p wasm/vendor/secp256k1
+          cp -a ${secp256k1WasmVendor}/. wasm/vendor/secp256k1/
+          chmod -R u+w wasm/vendor/secp256k1
+        '';
+        # The parent git tree records libbitcoinpqc as a gitlink, so the
+        # unpacked libbitcoinpqc/ directory is empty. Wasm compiles the C
+        # sources the published pin ships, including src/secp256k1_schnorr.c.
+        # Same copy emscripten-test and nodejs-test already do.
+        installLibbitcoinpqcSrc = ''
+          rm -rf libbitcoinpqc
+          mkdir -p libbitcoinpqc
+          cp -a ${libbitcoinpqcSrc}/. libbitcoinpqc/
+          chmod -R u+w libbitcoinpqc
+        '';
 
         # builtins.path (not cleanSource) so checked-out submodule files are visible
         # to Nix even though git ls-files only records the gitlink.
@@ -102,7 +154,7 @@
         rustCommon = {
           inherit src;
           pname = "bitcoinpqc";
-          version = "0.4.1";
+          version = "0.5.0";
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {};
@@ -112,7 +164,7 @@
           env = rustEnv;
         };
 
-        bitcoinpqc = pkgs.rustPlatform.buildRustPackage (rustCommon
+        bitcoinpqc = rustPlatform.buildRustPackage (rustCommon
           // {
             # libbitcoinpqc is not thread-safe under parallel integration tests.
             checkPhase = ''
@@ -123,7 +175,7 @@
             '';
             meta = with lib; {
               description = "Tapscript signature algorithms for Bitcoin P2MR (BIP 360)";
-              homepage = "https://github.com/bitcoin/libbitcoinpqc";
+              homepage = "https://github.com/cryptoquick/libbitcoinpqc-bindings";
               license = licenses.mit;
               platforms = platforms.unix;
             };
@@ -131,7 +183,7 @@
 
         rust-fmt =
           pkgs.runCommand "bitcoinpqc-rust-fmt" {
-            nativeBuildInputs = [pkgs.cargo pkgs.rustfmt];
+            nativeBuildInputs = [rustToolchain];
             inherit src;
           } ''
             set -euo pipefail
@@ -141,10 +193,10 @@
             echo ok > $out/result
           '';
 
-        rust-clippy = pkgs.rustPlatform.buildRustPackage (rustCommon
+        rust-clippy = rustPlatform.buildRustPackage (rustCommon
           // {
             pname = "bitcoinpqc-clippy";
-            nativeBuildInputs = rustNativeBuildInputs ++ [pkgs.clippy];
+            nativeBuildInputs = rustNativeBuildInputs ++ [rustToolchain];
             doCheck = true;
             checkPhase = ''
               runHook preCheck
@@ -163,7 +215,7 @@
             cargoBuildFlags = ["-p" "libbitcoinpqc-fuzz"];
           };
 
-        fuzz-compile = pkgs.rustPlatform.buildRustPackage (fuzzBuildCommon
+        fuzz-compile = rustPlatform.buildRustPackage (fuzzBuildCommon
           // {
             doCheck = false;
             # Match CI `cd fuzz && cargo check` (no libFuzzer link on stable).
@@ -212,7 +264,8 @@
             checkPhase = ''
               runHook preCheck
               export LD_LIBRARY_PATH="${lib.makeLibraryPath [pkgs.stdenv.cc.cc.lib libbitcoinpqcDrv]}"
-              bin_dir="target/x86_64-unknown-linux-gnu/release"
+              host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+              bin_dir="target/''${host_triple}/release"
               for target in ${lib.concatStringsSep " " fuzzTargets}; do
                 echo "=== fuzz smoke: $target ==="
                 mkdir -p "fuzz/corpus/$target"
@@ -222,8 +275,8 @@
             '';
           });
 
-        # Fast benchmark smoke: `sizes` group only (no CI=true — criterion needs sample_size >= 10).
-        bench-smoke = pkgs.rustPlatform.buildRustPackage (rustCommon
+        # Fast benchmark smoke: `sizes` group only (no CI=true; criterion needs sample_size >= 10).
+        bench-smoke = rustPlatform.buildRustPackage (rustCommon
           // {
             pname = "bitcoinpqc-bench-smoke";
             doCheck = true;
@@ -306,8 +359,18 @@
             set -euo pipefail
             work=$(mktemp -d)
             cp -r "$src/." "$work/"
+            chmod -R u+w "$work"
+            libdir="${libbitcoinpqcDrv}/lib"
+            export LD_LIBRARY_PATH="$libdir''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            # Darwin _find_library reads DYLD_LIBRARY_PATH; the sandbox may strip it.
+            export DYLD_LIBRARY_PATH="$libdir''${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+            # cwd is the first _find_library path. Copy the platform soname if present.
+            for name in libbitcoinpqc.dylib libbitcoinpqc.so; do
+              if [ -e "$libdir/$name" ]; then
+                cp "$libdir/$name" "$work/python/"
+              fi
+            done
             cd "$work/python"
-            export LD_LIBRARY_PATH="${libbitcoinpqcDrv}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             python3 -m unittest discover -s tests -v
             mkdir -p $out
             echo ok > $out/result
@@ -315,11 +378,11 @@
 
         nodejs-test = pkgs.buildNpmPackage {
           pname = "bitcoinpqc-nodejs-test";
-          version = "0.4.1";
+          version = "0.5.0";
           src = src;
           # Keep the full tree so `scripts/sync-c-sources.sh` can read ../libbitcoinpqc.
           npmRoot = "nodejs";
-          npmDepsHash = "sha256-1xi0HDmbQRdCPNSAystnaMaWPEk8ls3vlju809W5SGs=";
+          npmDepsHash = "sha256-BeZEC3TLcBweF+otE+JfVLkrUKtKS253eAAhacFoUGM=";
           nodejs = pkgs.nodejs_22;
 
           nativeBuildInputs = with pkgs; [
@@ -359,20 +422,26 @@
           '';
         };
 
+        # Unwrapped clang: the cc-wrapper injects host glibc headers, which
+        # break --target=wasm32-unknown-unknown (gnu/stubs-32.h).
         wasm32Clang = pkgs.writeShellScript "bitcoinpqc-wasm32-clang" ''
-          exec ${pkgs.clang}/bin/clang -include ${./wasm/secp_memmove_fix.h} "$@"
+          exec ${pkgs.clang.cc}/bin/clang -include ${./wasm/secp_memmove_fix.h} "$@"
         '';
 
         wasmBuildEnv = {
           "CC_wasm32-unknown-unknown" = wasm32Clang;
         };
 
-        wasm-check = pkgs.rustPlatform.buildRustPackage (rustCommon
+        wasm-check = rustPlatform.buildRustPackage (rustCommon
           // {
             pname = "bitcoinpqc-wasm-check";
             env = rustEnv // wasmBuildEnv;
             hardeningDisable = ["zerocallusedregs"];
             doCheck = true;
+            preCheck = ''
+              ${installLibbitcoinpqcSrc}
+              ${installWasmSecp}
+            '';
             checkPhase = ''
               runHook preCheck
               cargo check --target wasm32-unknown-unknown
@@ -380,18 +449,28 @@
             '';
           });
 
-        wasm-pack-test = pkgs.rustPlatform.buildRustPackage (rustCommon
+        wasm-pack-test = rustPlatform.buildRustPackage (rustCommon
           // {
             pname = "bitcoinpqc-wasm-pack-test";
             env = rustEnv // wasmBuildEnv;
             hardeningDisable = ["zerocallusedregs"];
+            # Nixpkgs rustc substitutes linker "lld" for bundled "rust-lld".
+            # wasm-pack runs `cargo install` unless `wasm-bindgen --version`
+            # on PATH already equals the crate (0.2.130).
+            # pkgs.wasm-bindgen-cli is that version.
             nativeBuildInputs =
               rustNativeBuildInputs
               ++ [
                 pkgs.wasm-pack
                 pkgs.nodejs_22
+                pkgs.lld
+                pkgs.wasm-bindgen-cli
               ];
             doCheck = true;
+            preCheck = ''
+              ${installLibbitcoinpqcSrc}
+              ${installWasmSecp}
+            '';
             checkPhase = ''
               runHook preCheck
               export HOME="$TMPDIR/home"
@@ -400,6 +479,87 @@
               runHook postCheck
             '';
           });
+
+        # Every lockfile tarball. hash is that entry's integrity string.
+        emscriptenNpmLock = lib.importJSON ./wasm/package-lock.json;
+        emscriptenNpmEntries = lib.mapAttrsToList (
+          _: module: {
+            resolved = module.resolved;
+            src = pkgs.fetchurl {
+              url = module.resolved;
+              hash =
+                if module ? integrity
+                then module.integrity
+                else throw "wasm/package-lock.json entry has resolved but no integrity";
+            };
+          }
+        ) (lib.filterAttrs (_: module: module ? resolved) emscriptenNpmLock.packages);
+        emscriptenNpmMap = pkgs.writeText "emscripten-npm-resolved.json" ''
+          {
+          ${lib.concatMapStringsSep ",\n" (entry: ''"${entry.resolved}": "${entry.src}"'') emscriptenNpmEntries}
+          }
+        '';
+        # Point npm ci at those store paths. package.json versions stay as locked.
+        emscriptenNpmRewrite = pkgs.writeText "rewrite-emscripten-lock.js" ''
+          const fs = require("fs");
+          const map = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const lockPath = process.argv[3];
+          const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          const walk = (value) => {
+            if (!value || typeof value !== "object") return;
+            if (
+              typeof value.resolved === "string"
+              && Object.prototype.hasOwnProperty.call(map, value.resolved)
+            ) {
+              value.resolved = "file:" + map[value.resolved];
+            }
+            for (const key of Object.keys(value)) walk(value[key]);
+          };
+          walk(lock);
+          fs.writeFileSync(lockPath, JSON.stringify(lock) + "\n");
+        '';
+
+        # Same commands as `just emscripten`: npm ci, npm run build, npm test.
+        # secp256k1-nodejs is rev 48305687. wasm_build.sh skips the clone when
+        # src/secp256k1.c and the two precomputed sources are present.
+        emscripten-test =
+          pkgs.runCommand "bitcoinpqc-emscripten-test" {
+            nativeBuildInputs = [
+              pkgs.emscripten
+              pkgs.nodejs_22
+              pkgs.python3
+            ];
+            inherit src;
+          } ''
+            set -euo pipefail
+            work=$(mktemp -d)
+            cp -a "$src/." "$work/"
+            chmod -R u+w "$work"
+            rm -rf "$work/libbitcoinpqc"
+            mkdir -p "$work/libbitcoinpqc"
+            cp -a ${libbitcoinpqcSrc}/. "$work/libbitcoinpqc/"
+            chmod -R u+w "$work/libbitcoinpqc"
+            secp_dest="$work/wasm/vendor/secp256k1"
+            rm -rf "$secp_dest"
+            mkdir -p "$secp_dest"
+            cp -a ${secp256k1-nodejs}/. "$secp_dest/"
+            chmod -R u+w "$secp_dest"
+            sed -i "1s|.*|#!${pkgs.bash}/bin/bash|" "$work/wasm/bin/wasm_build.sh"
+            export HOME="$work/home"
+            mkdir -p "$HOME"
+            export npm_config_cache="$work/npm-cache"
+            cd "$work/wasm"
+            node ${emscriptenNpmRewrite} ${emscriptenNpmMap} package-lock.json
+            npm config set offline true
+            npm ci
+            # tsc is "#!/usr/bin/env node". The sandbox has no /usr/bin/env.
+            # node_modules/.bin/tsc is a symlink to this file, same rewrite as wasm_build.sh.
+            sed -i "1s|.*|#!${pkgs.nodejs_22}/bin/node|" node_modules/typescript/bin/tsc
+            npm run build
+            npm test
+            mkdir -p $out
+            echo ok > $out/result
+          '';
 
         fmt-check =
           pkgs.runCommand "bitcoinpqc-bindings-fmt" {
@@ -411,14 +571,24 @@
             echo ok > $out/result
           '';
 
-        # flake.nix github input rev documents the composed C library pin.
+        # The C library input is the published GitHub revision.
         input-pin-sync =
           pkgs.runCommand "bitcoinpqc-input-pin-sync" {
             nativeBuildInputs = [pkgs.gnugrep];
             inherit src;
           } ''
             set -euo pipefail
-            grep -q '053e954534b13c1dbdc8ef4f9ae4d93bb301bab6' "$src/flake.nix"
+            inputs_section=$(sed -n '1,/^  outputs =/p' "$src/flake.nix")
+            printf '%s\n' "$inputs_section" | grep -F -q 'libbitcoinpqc.url = "github:cryptoquick/libbitcoinpqc/b092a8cc9412f4c542d814f01ef7d637705e2aac";'
+            if grep -F -q "builtins.fetch""Tree" "$src/flake.nix"; then
+              echo "libbitcoinpqc source must be the github rev, not fetchTree" >&2
+              exit 1
+            fi
+            stale_rev="053e9545""34b13c1dbdc8ef4f9ae4d93bb301bab6"
+            if grep -F -q "$stale_rev" "$src/flake.nix"; then
+              echo "stale libbitcoinpqc rev 053e954 is still required" >&2
+              exit 1
+            fi
             mkdir -p $out
             echo ok > $out/result
           '';
@@ -427,12 +597,12 @@
           default = bitcoinpqc;
           inherit bitcoinpqc;
           libbitcoinpqc = libbitcoinpqcDrv;
-          # Optional: `nix build .#wasm-check` (not in flake check yet).
           inherit wasm-check wasm-pack-test;
+          emscripten = emscripten-test;
         };
 
         checks = {
-          # Upstream C library gate (ctest, naming, install smoke, secp pin, …).
+          # Upstream C library gate (ctest, naming, install smoke, secp pin).
           inherit (upstreamChecks) libbitcoinpqc fmt naming install-smoke pin-sync;
 
           # Rust crate.
@@ -456,16 +626,16 @@
           # Language bindings.
           python = python-test;
           nodejs = nodejs-test;
-          # Wasm: `just wasm` / `just test-all` (custom clang sysroot; see packages.wasm-check).
+
+          # Wasm cargo check, wasm-pack, and the Emscripten package tests.
+          inherit wasm-check wasm-pack-test;
+          emscripten = emscripten-test;
         };
 
         devShells.default = pkgs.mkShell {
           inputsFrom = [libbitcoinpqcDrv bitcoinpqc];
           packages = with pkgs; [
-            rustc
-            cargo
-            rustfmt
-            clippy
+            rustToolchain
             rust-analyzer
             nightlyToolchain
             cargo-fuzz

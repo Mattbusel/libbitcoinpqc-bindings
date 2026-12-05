@@ -95,6 +95,9 @@ not used for P2MR construction fixtures.
 ## Related
 
 - P2MR construction: [`p2mr/README.md`](p2mr/README.md)
-- Integration tests for these signature algorithms live in this bindings repo
-  (not in the BIPs tree). Background:
-  [bitcoin/bips#2202](https://github.com/bitcoin/bips/pull/2202)
+- Algorithm e2e and golden vectors for BIP-360 tapscript signature algorithms
+  live here (bindings repo), not in the BIPs tree. Living construction
+  vectors match [bitcoin/bips#2376](https://github.com/bitcoin/bips/pull/2376)
+  (merge `13283d7a644ba8e98efe41b937e921aa25328352`). The prior snapshot was
+  [bitcoin/bips#2202](https://github.com/bitcoin/bips/pull/2202).
+

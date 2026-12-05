@@ -2,33 +2,26 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// Keep in sync with libbitcoinpqc/CMakeLists.txt FetchContent GIT_TAG and wasm/bin/wasm_build.sh.
+// Clone fallback only. The tree under wasm/vendor/secp256k1 is v0.7.1
+// (1a53f4961f337b4d166c25fce72ef0dc88806618). Nix copies that snapshot
+// without .git, and the sandbox has no git. Do not rev-parse or re-clone
+// when the three translation units are already present.
 const SECP256K1_TAG: &str = "v0.7.1";
 const SECP256K1_COMMIT: &str = "1a53f4961f337b4d166c25fce72ef0dc88806618";
 
-fn secp256k1_vendor_commit(secp_dir: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["-C", secp_dir.to_str()?, "rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+/// True when wasm/bin/wasm_build.sh would compile this tree in place.
+fn secp_sources_present(secp_dir: &Path) -> bool {
+    secp_dir.join("src/secp256k1.c").is_file()
+        && secp_dir.join("src/precomputed_ecmult.c").is_file()
+        && secp_dir.join("src/precomputed_ecmult_gen.c").is_file()
 }
 
-/// Fetch libsecp256k1 into wasm/vendor/ when missing or pinned commit mismatches.
+/// Use the vendored libsecp256k1 tree. Clone only when it is missing.
 fn ensure_secp256k1_vendor(manifest_dir: &Path) -> PathBuf {
     let secp_dir = manifest_dir.join("wasm/vendor/secp256k1");
-    let marker = secp_dir.join("src/secp256k1.c");
 
-    if marker.is_file() {
-        if secp256k1_vendor_commit(&secp_dir).as_deref() == Some(SECP256K1_COMMIT) {
-            return secp_dir;
-        }
-        eprintln!(
-            "libsecp256k1 vendor commit mismatch; re-fetching {SECP256K1_TAG} ({SECP256K1_COMMIT})"
-        );
+    if secp_sources_present(&secp_dir) {
+        return secp_dir;
     }
 
     if secp_dir.exists() {
@@ -190,6 +183,7 @@ fn build_wasm_lib(manifest_dir: &Path) {
         "src/slh_dsa/sign.c",
         "src/slh_dsa/verify.c",
         "src/slh_dsa/utils.c",
+        "src/slh_dsa/external_message.c",
         "sphincsplus/ref/address.c",
         "sphincsplus/ref/fors.c",
         "sphincsplus/ref/hash_sha2.c",
@@ -292,6 +286,231 @@ fn link_native_libbitcoinpqc(prefix: &Path) {
     );
 }
 
+/// Native Windows MSVC. Default Visual Studio generator. Do not set gcc.
+fn build_windows_msvc_libbitcoinpqc() -> PathBuf {
+    cmake::Config::new("libbitcoinpqc").build()
+}
+
+const WINDOWS_MSVC_SECP_LIB_NAMES: &[&str] = &["secp256k1.lib", "libsecp256k1.lib"];
+
+fn skip_windows_msvc_secp_search_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("CMakeFiles")
+        || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case("secp256k1-src")
+        || name.eq_ignore_ascii_case("secp256k1-subbuild")
+}
+
+fn find_named_file_in_tree(root: &Path, names: &[&str], max_depth: usize) -> Option<PathBuf> {
+    fn walk(dir: &Path, names: &[&str], depth: usize, max_depth: usize) -> Option<PathBuf> {
+        if depth > max_depth {
+            return None;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => return None,
+        };
+        for entry in entries.flatten() {
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let name = entry.file_name();
+            if skip_windows_msvc_secp_search_dir(&name.to_string_lossy()) {
+                continue;
+            }
+            if let Some(found) = walk(&entry.path(), names, depth + 1, max_depth) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    if !root.is_dir() {
+        return None;
+    }
+    walk(root, names, 0, max_depth)
+}
+
+/// FetchContent secp256k1 is often built as a nested CMake target, not installed
+/// next to bitcoinpqc.lib. cmake crate binary dir is prefix/build.
+fn find_windows_msvc_secp_lib(prefix: &Path) -> Option<PathBuf> {
+    let lib_dir = prefix.join("lib");
+    let configs = ["", "Debug", "Release", "RelWithDebInfo", "MinSizeRel"];
+    for config in configs {
+        let dir = if config.is_empty() {
+            lib_dir.clone()
+        } else {
+            lib_dir.join(config)
+        };
+        for name in WINDOWS_MSVC_SECP_LIB_NAMES {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let cmake_build = prefix.join("build");
+    let nested_dirs = [
+        cmake_build.join("_deps/secp256k1-build"),
+        cmake_build.join("_deps/secp256k1-build/src"),
+        cmake_build.join("_deps/secp256k1-build/lib"),
+    ];
+    for nested in nested_dirs {
+        for config in configs {
+            let dir = if config.is_empty() {
+                nested.clone()
+            } else {
+                nested.join(config)
+            };
+            for name in WINDOWS_MSVC_SECP_LIB_NAMES {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    if let Some(found) = find_named_file_in_tree(&cmake_build, WINDOWS_MSVC_SECP_LIB_NAMES, 8) {
+        return Some(found);
+    }
+    find_named_file_in_tree(prefix, WINDOWS_MSVC_SECP_LIB_NAMES, 8)
+}
+
+fn format_dir_listing(root: &Path, max_depth: usize, cap: usize) -> String {
+    if !root.exists() {
+        return format!("{} (missing)", root.display());
+    }
+    if !root.is_dir() {
+        return format!("{} (not a directory)", root.display());
+    }
+    let mut lines = Vec::new();
+    fn rec(dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<String>, cap: usize) {
+        if lines.len() >= cap || depth > max_depth {
+            return;
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                lines.push(format!("{} (unreadable)", dir.display()));
+                return;
+            }
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if lines.len() >= cap {
+                lines.push("... truncated ...".to_string());
+                return;
+            }
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                lines.push(format!("{} (dir)", path.display()));
+                let name = entry.file_name();
+                if skip_windows_msvc_secp_search_dir(&name.to_string_lossy()) {
+                    continue;
+                }
+                rec(&path, depth + 1, max_depth, lines, cap);
+            } else {
+                lines.push(format!("{} (file)", path.display()));
+            }
+        }
+    }
+    rec(root, 0, max_depth, &mut lines, cap);
+    if lines.is_empty() {
+        format!("{} (empty)", root.display())
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn collect_lib_files(root: &Path, out: &mut Vec<PathBuf>, cap: usize) {
+    if out.len() >= cap || !root.is_dir() {
+        return;
+    }
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        if out.len() >= cap {
+            return;
+        }
+        let path = entry.path();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            let name = entry.file_name();
+            if skip_windows_msvc_secp_search_dir(&name.to_string_lossy()) {
+                continue;
+            }
+            collect_lib_files(&path, out, cap);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lib"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn panic_windows_msvc_missing_secp(prefix: &Path) -> ! {
+    let lib_dir = prefix.join("lib");
+    let cmake_build = prefix.join("build");
+    let mut lib_files = Vec::new();
+    collect_lib_files(&lib_dir, &mut lib_files, 50);
+    collect_lib_files(&cmake_build, &mut lib_files, 100);
+    let lib_file_list = if lib_files.is_empty() {
+        "(no .lib files found)".to_string()
+    } else {
+        lib_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    panic!(
+        "windows-msvc: neither secp256k1.lib nor libsecp256k1.lib found under cmake prefix {} \
+         or nested cmake build {}. Cannot drop secp256k1 from the link.\n\
+         prefix/lib:\n{}\n\
+         cmake build tree:\n{}\n\
+         .lib files:\n{}",
+        prefix.display(),
+        cmake_build.display(),
+        format_dir_listing(&lib_dir, 3, 200),
+        format_dir_listing(&cmake_build, 4, 200),
+        lib_file_list
+    );
+}
+
+/// VS multi-config may install under lib, lib/Debug, or lib/Release.
+/// rustc windows-msvc already links kernel32 (InitOnceExecuteOnce).
+/// secp256k1.lib is linked by full path (same form as Unix libsecp256k1.a).
+fn link_windows_msvc_libbitcoinpqc(prefix: &Path) {
+    let lib_dir = prefix.join("lib");
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        lib_dir.join("Debug").display()
+    );
+    println!(
+        "cargo:rustc-link-search=native={}",
+        lib_dir.join("Release").display()
+    );
+    println!("cargo:rustc-link-lib=static=bitcoinpqc");
+    let secp_lib = find_windows_msvc_secp_lib(prefix)
+        .unwrap_or_else(|| panic_windows_msvc_missing_secp(prefix));
+    // Full path so rustc/link.exe does not search for secp256k1.lib (LNK1181).
+    println!("cargo:rustc-link-arg={}", secp_lib.display());
+}
+
 fn main() {
     rerun_if_sources_changed();
     println!("cargo:rerun-if-env-changed=LIBBITCOINPQC_PREFIX");
@@ -311,6 +530,28 @@ fn main() {
 
     if target.starts_with("wasm32") {
         build_wasm_lib(&manifest_dir);
+    } else if target.ends_with("-windows-msvc") {
+        let dst = if let Some(prefix) = lib_prefix {
+            PathBuf::from(prefix)
+        } else {
+            build_windows_msvc_libbitcoinpqc()
+        };
+        link_windows_msvc_libbitcoinpqc(&dst);
+    } else if target.ends_with("-windows-gnu") {
+        // Local MinGW only. Native Windows CI is MSVC.
+        let dst = if let Some(prefix) = lib_prefix {
+            PathBuf::from(prefix)
+        } else {
+            cmake::Config::new("libbitcoinpqc")
+                .generator("Ninja")
+                .define("CMAKE_C_COMPILER", "gcc")
+                .build()
+        };
+        let lib_dir = dst.join("lib");
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-lib=static=bitcoinpqc");
+        println!("cargo:rustc-link-lib=static=secp256k1");
+        println!("cargo:rustc-link-lib=pthread");
     } else if let Some(prefix) = lib_prefix {
         link_native_libbitcoinpqc(Path::new(&prefix));
     } else {
