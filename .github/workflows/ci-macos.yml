@@ -2,7 +2,7 @@ name: CI macOS
 
 on:
   push:
-    branches: [ main, 27-slh-dsa-sha-2-128s, wasm-tests ]
+    branches: [ main, 27-slh-dsa-sha-2-128s, wasm-tests, qstate-ci-run ]
   pull_request:
     branches: [ main, 27-slh-dsa-sha-2-128s, wasm-tests ]
 
