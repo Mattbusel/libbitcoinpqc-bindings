@@ -1,0 +1,50 @@
+name: qstate bench run
+
+# Full benchmark run for benches/REPORT.md. Measures one pinned commit of the
+# qstate-cross-implementation branch; this branch only carries the workflow.
+on:
+  push:
+    branches: [qstate-bench-run]
+  workflow_dispatch:
+
+env:
+  MEASURED: 3eeaf13d224241581fec798770f38ad2e937b7c2
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.MEASURED }}
+          submodules: true
+      - name: Toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libclang-dev cmake
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustc -V
+          lscpu | head -20
+      - name: Build
+        run: cargo bench --features bench --bench sig_benchmarks --no-run
+      - name: Full run
+        env:
+          # GitHub sets CI=true, which would shorten warm-up and measurement.
+          CI: "false"
+        run: |
+          git status --short
+          cargo bench --features bench --bench sig_benchmarks -- --noplot 2>&1 | tee bench.log
+          git rev-parse HEAD
+          git status --short
+          cat benches/REPORT.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: |
+            benches/REPORT.md
+            bench.log
+            target/criterion/**/new/estimates.json
