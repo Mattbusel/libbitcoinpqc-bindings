@@ -1,23 +1,31 @@
 //! Benchmarks for every signature algorithm `bitcoinpqc` supports (secp256k1 Schnorr, ML-DSA-44,
-//! SLH-DSA-SHA2-128s), and the generator for `benches/REPORT.md`.
+//! SLH-DSA-SHA2-128s), a second implementation of the post-quantum ones, and the generator for
+//! `benches/REPORT.md`.
 //!
-//! Every timing goes through the public Rust API, so it includes what a caller of this crate pays:
-//! the FFI call, allocating the returned buffers, and zeroizing secret keys on drop.
+//! Two implementations:
+//! - `libbitcoinpqc`: this crate, through the public Rust API. Every timing includes what a caller
+//!   pays: the FFI call, allocating the returned buffers, and zeroizing secret keys on drop.
+//! - `qstate`: qstate's single-algorithm suites, which run RustCrypto `ml-dsa` and `slh-dsa`. It
+//!   also covers the parameter sets libbitcoinpqc does not implement: ML-DSA-65 and ML-DSA-87, and
+//!   SLH-DSA-SHA2 128f, 192s, 192f, 256s and 256f.
 //!
 //! What keeps the numbers honest:
 //! - Messages are 32-byte sighashes, which is what tapscript signs. `SECP256K1_SCHNORR` signs
 //!   exactly 32 bytes.
-//! - Signing rotates through distinct messages. ML-DSA signing here is deterministic
+//! - Signing rotates through distinct messages. ML-DSA signing in libbitcoinpqc is deterministic
 //!   (`rnd` = SHAKE256(sk || m)), so one fixed message repeats the same number of rejection rounds
 //!   on every call: it measures a single draw from a distribution whose mean is 4.25 rounds for
 //!   ML-DSA-44 (FIPS 204, Table 1).
 //! - Key generation rotates through entropy made before timing starts.
-//! - Verification rotates through distinct valid signatures.
-//! - Sizes come from the library and are checked against real keys and signatures.
+//! - Verification rotates through distinct valid signatures and starts from the encoded public key
+//!   in both implementations: libbitcoinpqc decodes it in every call, and qstate's
+//!   `HybridPublicKey::from_bytes` runs inside the timed loop.
+//! - Sizes come from the libraries and are checked against real keys and signatures. Where both
+//!   implementations run a parameter set, their sizes must agree.
 //!
-//! `cargo bench --features bench` rewrites `benches/REPORT.md` once all nine timings were measured
-//! in this run. Filtered runs (`-- ml_dsa_44`, `-- signing`) print their numbers and leave the
-//! report alone. `CI=true` shortens warm-up and measurement.
+//! `cargo bench --features bench` rewrites `benches/REPORT.md` once every timing was measured in
+//! this run. Filtered runs (`-- ml_dsa_44`, `-- qstate`, `-- signing`) print their numbers and leave
+//! the report alone. `CI=true` shortens warm-up and measurement.
 
 use std::cell::{Cell, OnceCell};
 use std::fmt::Write as _;
@@ -26,7 +34,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use criterion::{criterion_group, BenchmarkGroup, Criterion, SamplingMode};
+use criterion::{criterion_group, BenchmarkGroup, BenchmarkId, Criterion, SamplingMode};
+use qstate::{
+    HybridPublicKey, HybridSecretKey, HybridSignature, MasterSeed, MlDsaLevel, SignatureSuite,
+    SlhDsaParams,
+};
 use rand::{rng, RngExt};
 
 use bitcoinpqc::{
@@ -34,49 +46,144 @@ use bitcoinpqc::{
     KeyPair, Signature,
 };
 
-/// One algorithm under test.
-struct Alg {
-    algorithm: Algorithm,
+/// One parameter set, and which implementations run it.
+struct Set {
     /// Benchmark id, and the filter name (`cargo bench --features bench -- ml_dsa_44`).
     id: &'static str,
     /// Name in the report.
     label: &'static str,
-    /// Bytes of keygen entropy: the amount the library requires.
-    entropy: usize,
+    libbitcoinpqc: Option<Algorithm>,
+    qstate: Option<SignatureSuite>,
     /// Distinct signatures in the verification pool.
     verify_pool: usize,
     /// Keygen and signing take long enough to need flat sampling and 10 samples.
     slow: bool,
 }
 
-const ALGS: [Alg; 3] = [
-    Alg {
-        algorithm: Algorithm::SECP256K1_SCHNORR,
-        id: "secp256k1",
-        label: "secp256k1 (BIP 340)",
-        entropy: 32,
+const fn ml_dsa(
+    id: &'static str,
+    label: &'static str,
+    libbitcoinpqc: Option<Algorithm>,
+    level: MlDsaLevel,
+) -> Set {
+    Set {
+        id,
+        label,
+        libbitcoinpqc,
+        qstate: Some(SignatureSuite::MlDsaOnly(level)),
         verify_pool: 1024,
         slow: false,
-    },
-    Alg {
-        algorithm: Algorithm::ML_DSA_44,
-        id: "ml_dsa_44",
-        label: "ML-DSA-44",
-        entropy: 128,
-        verify_pool: 1024,
-        slow: false,
-    },
-    Alg {
-        algorithm: Algorithm::SLH_DSA_SHA2_128S,
-        id: "slh_dsa_sha2_128s",
-        label: "SLH-DSA-SHA2-128s",
-        entropy: 128,
+    }
+}
+
+const fn slh_dsa(
+    id: &'static str,
+    label: &'static str,
+    libbitcoinpqc: Option<Algorithm>,
+    params: SlhDsaParams,
+) -> Set {
+    Set {
+        id,
+        label,
+        libbitcoinpqc,
+        qstate: Some(SignatureSuite::SlhDsaOnly(params)),
         verify_pool: 16,
         slow: true,
+    }
+}
+
+/// Report row order. SLH-DSA covers the SHA2 sets: libbitcoinpqc implements SHA2-128s.
+const SETS: [Set; 10] = [
+    Set {
+        id: "secp256k1",
+        label: "secp256k1 (BIP 340)",
+        libbitcoinpqc: Some(Algorithm::SECP256K1_SCHNORR),
+        qstate: None,
+        verify_pool: 1024,
+        slow: false,
     },
+    ml_dsa(
+        "ml_dsa_44",
+        "ML-DSA-44",
+        Some(Algorithm::ML_DSA_44),
+        MlDsaLevel::MlDsa44,
+    ),
+    ml_dsa("ml_dsa_65", "ML-DSA-65", None, MlDsaLevel::MlDsa65),
+    ml_dsa("ml_dsa_87", "ML-DSA-87", None, MlDsaLevel::MlDsa87),
+    slh_dsa(
+        "slh_dsa_sha2_128s",
+        "SLH-DSA-SHA2-128s",
+        Some(Algorithm::SLH_DSA_SHA2_128S),
+        SlhDsaParams::Sha2_128s,
+    ),
+    slh_dsa(
+        "slh_dsa_sha2_128f",
+        "SLH-DSA-SHA2-128f",
+        None,
+        SlhDsaParams::Sha2_128f,
+    ),
+    slh_dsa(
+        "slh_dsa_sha2_192s",
+        "SLH-DSA-SHA2-192s",
+        None,
+        SlhDsaParams::Sha2_192s,
+    ),
+    slh_dsa(
+        "slh_dsa_sha2_192f",
+        "SLH-DSA-SHA2-192f",
+        None,
+        SlhDsaParams::Sha2_192f,
+    ),
+    slh_dsa(
+        "slh_dsa_sha2_256s",
+        "SLH-DSA-SHA2-256s",
+        None,
+        SlhDsaParams::Sha2_256s,
+    ),
+    slh_dsa(
+        "slh_dsa_sha2_256f",
+        "SLH-DSA-SHA2-256f",
+        None,
+        SlhDsaParams::Sha2_256f,
+    ),
 ];
 
-/// Benchmark groups, in report column order.
+/// The two implementations, in report column order.
+#[derive(Clone, Copy)]
+enum Imp {
+    Libbitcoinpqc,
+    Qstate,
+}
+
+const IMPS: [Imp; 2] = [Imp::Libbitcoinpqc, Imp::Qstate];
+
+impl Imp {
+    /// Benchmark id, and the filter name (`cargo bench --features bench -- qstate`).
+    fn id(self) -> &'static str {
+        match self {
+            Imp::Libbitcoinpqc => "libbitcoinpqc",
+            Imp::Qstate => "qstate",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Imp::Libbitcoinpqc => "libbitcoinpqc",
+            Imp::Qstate => "qstate (RustCrypto)",
+        }
+    }
+}
+
+impl Set {
+    fn runs(&self, imp: Imp) -> bool {
+        match imp {
+            Imp::Libbitcoinpqc => self.libbitcoinpqc.is_some(),
+            Imp::Qstate => self.qstate.is_some(),
+        }
+    }
+}
+
+/// Benchmark groups, in report order.
 const OPS: [(&str, &str); 3] = [
     ("keygen", "Key generation"),
     ("signing", "Signing"),
@@ -121,26 +228,67 @@ fn random_bytes(len: usize) -> Vec<u8> {
     bytes
 }
 
+// LIBBITCOINPQC INPUTS
+
+/// Bytes of keygen entropy: the amount the library requires.
+fn entropy_len(algorithm: Algorithm) -> usize {
+    if algorithm == Algorithm::SECP256K1_SCHNORR {
+        32
+    } else {
+        128
+    }
+}
+
 /// Keygen input the library accepts. For secp256k1 the entropy is the secret key itself, so a
 /// draw outside the curve order (probability about 2^-128) is redrawn. PQC keygen accepts any
 /// 128 bytes.
-fn valid_entropy(alg: &Alg) -> Vec<u8> {
+fn valid_entropy(algorithm: Algorithm) -> Vec<u8> {
     loop {
-        let entropy = random_bytes(alg.entropy);
-        if alg.algorithm != Algorithm::SECP256K1_SCHNORR
-            || generate_keypair(alg.algorithm, &entropy).is_ok()
+        let entropy = random_bytes(entropy_len(algorithm));
+        if algorithm != Algorithm::SECP256K1_SCHNORR
+            || generate_keypair(algorithm, &entropy).is_ok()
         {
             return entropy;
         }
     }
 }
 
-fn entropy_pool(alg: &Alg) -> Vec<Vec<u8>> {
-    (0..POOL).map(|_| valid_entropy(alg)).collect()
+fn entropy_pool(algorithm: Algorithm) -> Vec<Vec<u8>> {
+    (0..POOL).map(|_| valid_entropy(algorithm)).collect()
 }
 
-fn keypair(alg: &Alg) -> KeyPair {
-    generate_keypair(alg.algorithm, &valid_entropy(alg)).expect("keygen")
+fn keypair(algorithm: Algorithm) -> KeyPair {
+    generate_keypair(algorithm, &valid_entropy(algorithm)).expect("keygen")
+}
+
+// QSTATE INPUTS
+
+fn master_seed() -> MasterSeed {
+    MasterSeed::from_slice(&random_bytes(32)).expect("32-byte seed")
+}
+
+fn seed_pool() -> Vec<MasterSeed> {
+    (0..POOL).map(|_| master_seed()).collect()
+}
+
+fn qstate_key(suite: SignatureSuite) -> HybridSecretKey {
+    HybridSecretKey::from_seed(&master_seed(), suite)
+}
+
+/// The FIPS 204/205 public key inside a single-algorithm qstate key.
+fn fips_public_key(public_key: &HybridPublicKey) -> &[u8] {
+    match public_key.suite() {
+        SignatureSuite::MlDsaOnly(_) => public_key.ml_dsa_bytes(),
+        _ => public_key.slh_dsa_bytes(),
+    }
+}
+
+/// The FIPS 204/205 signature inside a single-algorithm qstate signature.
+fn fips_signature(signature: &HybridSignature) -> &[u8] {
+    match signature.suite {
+        SignatureSuite::MlDsaOnly(_) => &signature.ml_dsa,
+        _ => &signature.slh_dsa,
+    }
 }
 
 fn sighashes(n: usize) -> Vec<[u8; 32]> {
@@ -157,69 +305,126 @@ fn next(counter: &Cell<usize>, len: usize) -> usize {
     i % len
 }
 
+// BENCHMARKS
+
 fn bench_keygen(c: &mut Criterion) {
     let mut group = c.benchmark_group("keygen");
-    for alg in &ALGS {
-        configure(&mut group, alg.slow);
-        let pool = OnceCell::new();
-        let counter = Cell::new(0);
-        group.bench_function(alg.id, |b| {
-            let pool = pool.get_or_init(|| entropy_pool(alg));
-            b.iter(|| {
-                let entropy = &pool[next(&counter, pool.len())];
-                generate_keypair(alg.algorithm, black_box(entropy)).expect("keygen")
+    for set in &SETS {
+        configure(&mut group, set.slow);
+        if let Some(algorithm) = set.libbitcoinpqc {
+            let pool = OnceCell::new();
+            let counter = Cell::new(0);
+            group.bench_function(BenchmarkId::new(Imp::Libbitcoinpqc.id(), set.id), |b| {
+                let pool = pool.get_or_init(|| entropy_pool(algorithm));
+                b.iter(|| {
+                    let entropy = &pool[next(&counter, pool.len())];
+                    generate_keypair(algorithm, black_box(entropy)).expect("keygen")
+                });
             });
-        });
+        }
+        if let Some(suite) = set.qstate {
+            let pool = OnceCell::new();
+            let counter = Cell::new(0);
+            group.bench_function(BenchmarkId::new(Imp::Qstate.id(), set.id), |b| {
+                let pool = pool.get_or_init(seed_pool);
+                b.iter(|| {
+                    let seed = &pool[next(&counter, pool.len())];
+                    HybridSecretKey::from_seed(black_box(seed), suite)
+                });
+            });
+        }
     }
     group.finish();
 }
 
 fn bench_signing(c: &mut Criterion) {
     let mut group = c.benchmark_group("signing");
-    for alg in &ALGS {
-        configure(&mut group, alg.slow);
-        let state = OnceCell::new();
-        let counter = Cell::new(0);
-        group.bench_function(alg.id, |b| {
-            let (keypair, messages) = state.get_or_init(|| (keypair(alg), sighashes(POOL)));
-            b.iter(|| {
-                let message = &messages[next(&counter, messages.len())];
-                sign(&keypair.secret_key, black_box(message)).expect("sign")
+    for set in &SETS {
+        configure(&mut group, set.slow);
+        if let Some(algorithm) = set.libbitcoinpqc {
+            let state = OnceCell::new();
+            let counter = Cell::new(0);
+            group.bench_function(BenchmarkId::new(Imp::Libbitcoinpqc.id(), set.id), |b| {
+                let (keypair, messages) =
+                    state.get_or_init(|| (keypair(algorithm), sighashes(POOL)));
+                b.iter(|| {
+                    let message = &messages[next(&counter, messages.len())];
+                    sign(&keypair.secret_key, black_box(message)).expect("sign")
+                });
             });
-        });
+        }
+        if let Some(suite) = set.qstate {
+            let state = OnceCell::new();
+            let counter = Cell::new(0);
+            group.bench_function(BenchmarkId::new(Imp::Qstate.id(), set.id), |b| {
+                let (secret_key, messages) =
+                    state.get_or_init(|| (qstate_key(suite), sighashes(POOL)));
+                b.iter(|| {
+                    let message = &messages[next(&counter, messages.len())];
+                    qstate::sign(secret_key, black_box(message), b"").expect("sign")
+                });
+            });
+        }
     }
     group.finish();
 }
 
 fn bench_verification(c: &mut Criterion) {
     let mut group = c.benchmark_group("verification");
-    for alg in &ALGS {
+    for set in &SETS {
         // Verification is fast for every algorithm, including SLH-DSA.
         configure(&mut group, false);
-        let state = OnceCell::new();
-        let counter = Cell::new(0);
-        group.bench_function(alg.id, |b| {
-            let (keypair, signed) = state.get_or_init(|| {
-                let keypair = keypair(alg);
-                let signed: Vec<([u8; 32], Signature)> = sighashes(alg.verify_pool)
-                    .into_iter()
-                    .map(|m| {
-                        let sig = sign(&keypair.secret_key, &m).expect("sign");
-                        (m, sig)
-                    })
-                    .collect();
-                (keypair, signed)
+        if let Some(algorithm) = set.libbitcoinpqc {
+            let state = OnceCell::new();
+            let counter = Cell::new(0);
+            group.bench_function(BenchmarkId::new(Imp::Libbitcoinpqc.id(), set.id), |b| {
+                let (keypair, signed) = state.get_or_init(|| {
+                    let keypair = keypair(algorithm);
+                    let signed: Vec<([u8; 32], Signature)> = sighashes(set.verify_pool)
+                        .into_iter()
+                        .map(|m| {
+                            let sig = sign(&keypair.secret_key, &m).expect("sign");
+                            (m, sig)
+                        })
+                        .collect();
+                    (keypair, signed)
+                });
+                b.iter(|| {
+                    let (message, signature) = &signed[next(&counter, signed.len())];
+                    verify(
+                        &keypair.public_key,
+                        black_box(message),
+                        black_box(signature),
+                    )
+                    .expect("verify")
+                });
             });
-            b.iter(|| {
-                let (message, signature) = &signed[next(&counter, signed.len())];
-                verify(
-                    &keypair.public_key,
-                    black_box(message),
-                    black_box(signature),
-                )
-                .expect("verify")
+        }
+        if let Some(suite) = set.qstate {
+            let state = OnceCell::new();
+            let counter = Cell::new(0);
+            group.bench_function(BenchmarkId::new(Imp::Qstate.id(), set.id), |b| {
+                let (public_key, signed) = state.get_or_init(|| {
+                    let secret_key = qstate_key(suite);
+                    let signed: Vec<([u8; 32], HybridSignature)> = sighashes(set.verify_pool)
+                        .into_iter()
+                        .map(|m| (m, qstate::sign(&secret_key, &m, b"").expect("sign")))
+                        .collect();
+                    (secret_key.public_key().to_bytes(), signed)
+                });
+                b.iter(|| {
+                    let (message, signature) = &signed[next(&counter, signed.len())];
+                    let public_key =
+                        HybridPublicKey::from_bytes(black_box(public_key)).expect("public key");
+                    assert!(qstate::verify(
+                        &public_key,
+                        black_box(message),
+                        b"",
+                        black_box(signature)
+                    ));
+                });
             });
-        });
+        }
     }
     group.finish();
 }
@@ -229,26 +434,37 @@ criterion_group!(benches, bench_keygen, bench_signing, bench_verification);
 fn main() {
     // Results written before this instant are from an earlier run and stay out of the report.
     let started = SystemTime::now();
-    let sizes: Vec<Sizes> = ALGS.iter().map(sizes).collect();
+    let sizes: Vec<Sizes> = SETS.iter().map(sizes).collect();
 
     benches();
     Criterion::default().configure_from_args().final_summary();
 
     let results = read_results(started);
-    println!("\n{}", performance_table(&results));
+    for ((_, op_label), op) in OPS.iter().zip(&results) {
+        println!("\n{op_label}\n\n{}", performance_table(op));
+    }
     println!("{}", size_table(&sizes));
 
-    let measured = results.iter().flatten().filter(|r| r.is_some()).count();
+    let expected = OPS.len()
+        * SETS
+            .iter()
+            .map(|s| IMPS.iter().filter(|i| s.runs(**i)).count())
+            .sum::<usize>();
+    let measured = results
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|r| r.is_some())
+        .count();
     let report = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/REPORT.md");
-    if measured == OPS.len() * ALGS.len() {
+    if measured == expected {
         let text = report_markdown(&results, &sizes);
         std::fs::write(&report, text).expect("write benches/REPORT.md");
         println!("Report written: {}", report.display());
     } else {
         println!(
-            "{measured} of {} timings measured in this run, so {} was not rewritten. \
+            "{measured} of {expected} timings measured in this run, so {} was not rewritten. \
              Run `cargo bench --features bench` without a filter to regenerate it.",
-            OPS.len() * ALGS.len(),
             report.display()
         );
     }
@@ -257,40 +473,91 @@ fn main() {
 // SIZES
 
 struct Sizes {
-    secret_key: usize,
+    /// `None` where only qstate runs the set: qstate keeps a 32-byte seed, not an encoded key.
+    secret_key: Option<usize>,
     public_key: usize,
     signature: usize,
 }
 
+/// Sizes of one parameter set, checked against real keys and signatures. Where both
+/// implementations run the set, they must agree.
+fn sizes(set: &Set) -> Sizes {
+    let ours = set
+        .libbitcoinpqc
+        .map(|algorithm| libbitcoinpqc_sizes(set, algorithm));
+    let theirs = set.qstate.map(|suite| qstate_sizes(set, suite));
+    if let (Some(ours), Some(theirs)) = (&ours, &theirs) {
+        assert_eq!(
+            (ours.public_key, ours.signature),
+            (theirs.public_key, theirs.signature),
+            "{}: libbitcoinpqc and qstate sizes differ",
+            set.label
+        );
+    }
+    ours.or(theirs).expect("every set has an implementation")
+}
+
 /// Sizes the library reports, checked against a real key pair and signature.
-fn sizes(alg: &Alg) -> Sizes {
-    let keypair = keypair(alg);
+fn libbitcoinpqc_sizes(set: &Set, algorithm: Algorithm) -> Sizes {
+    let keypair = keypair(algorithm);
     let message = [0x5a; 32];
     let signature = sign(&keypair.secret_key, &message).expect("sign");
     verify(&keypair.public_key, &message, &signature).expect("verify");
 
     let sizes = Sizes {
-        secret_key: secret_key_size(alg.algorithm),
-        public_key: public_key_size(alg.algorithm),
-        signature: signature_size(alg.algorithm),
+        secret_key: Some(secret_key_size(algorithm)),
+        public_key: public_key_size(algorithm),
+        signature: signature_size(algorithm),
     };
     assert_eq!(
-        keypair.secret_key.bytes.len(),
+        Some(keypair.secret_key.bytes.len()),
         sizes.secret_key,
         "{} secret key",
-        alg.label
+        set.label
     );
     assert_eq!(
         keypair.public_key.bytes.len(),
         sizes.public_key,
         "{} public key",
-        alg.label
+        set.label
     );
     assert_eq!(
         signature.bytes.len(),
         sizes.signature,
         "{} signature",
-        alg.label
+        set.label
+    );
+    sizes
+}
+
+/// FIPS sizes qstate reports for a suite, checked against a real key and signature.
+fn qstate_sizes(set: &Set, suite: SignatureSuite) -> Sizes {
+    let secret_key = qstate_key(suite);
+    let message = [0x5a; 32];
+    let signature = qstate::sign(&secret_key, &message, b"").expect("sign");
+    assert!(qstate::verify(
+        secret_key.public_key(),
+        &message,
+        b"",
+        &signature
+    ));
+
+    let sizes = Sizes {
+        secret_key: None,
+        public_key: suite.ml_dsa_verifying_key_len() + suite.slh_dsa_verifying_key_len(),
+        signature: suite.ml_dsa_signature_len() + suite.slh_dsa_signature_len(),
+    };
+    assert_eq!(
+        fips_public_key(secret_key.public_key()).len(),
+        sizes.public_key,
+        "{} public key",
+        set.label
+    );
+    assert_eq!(
+        fips_signature(&signature).len(),
+        sizes.signature,
+        "{} signature",
+        set.label
     );
     sizes
 }
@@ -305,6 +572,9 @@ struct Estimate {
     median_high: f64,
     mean: f64,
 }
+
+/// results[op][set][imp]: `None` unless criterion wrote the estimate during this run.
+type Results = Vec<Vec<[Option<Estimate>; 2]>>;
 
 /// Where criterion writes, resolved the way criterion 0.8 resolves it.
 fn criterion_dir() -> PathBuf {
@@ -327,17 +597,22 @@ fn criterion_dir() -> PathBuf {
     }
 }
 
-/// results[op][alg]: `None` unless criterion wrote the estimate during this run.
-fn read_results(started: SystemTime) -> Vec<Vec<Option<Estimate>>> {
+fn read_results(started: SystemTime) -> Results {
     let dir = criterion_dir();
     OPS.iter()
         .map(|(op, _)| {
-            ALGS.iter()
-                .map(|alg| {
-                    read_estimate(
-                        &dir.join(op).join(alg.id).join("new/estimates.json"),
-                        started,
-                    )
+            SETS.iter()
+                .map(|set| {
+                    IMPS.map(|imp| {
+                        let path = dir
+                            .join(op)
+                            .join(imp.id())
+                            .join(set.id)
+                            .join("new/estimates.json");
+                        set.runs(imp)
+                            .then(|| read_estimate(&path, started))
+                            .flatten()
+                    })
                 })
                 .collect()
         })
@@ -361,23 +636,34 @@ fn read_estimate(path: &Path, started: SystemTime) -> Option<Estimate> {
 
 // REPORT
 
-fn performance_table(results: &[Vec<Option<Estimate>>]) -> String {
+/// One operation: a row per parameter set, a column per implementation.
+fn performance_table(op: &[[Option<Estimate>; 2]]) -> String {
+    // secp256k1 through libbitcoinpqc.
+    let base = op[0][0];
     let mut out = String::new();
-    out.push_str("| Algorithm | Key generation | Signing | Verification |\n");
-    out.push_str("|-----------|----------------|---------|--------------|\n");
-    for (a, alg) in ALGS.iter().enumerate() {
-        let _ = write!(out, "| {} |", alg.label);
-        for row in results {
-            let cell = match (row[a], row[0]) {
-                (Some(e), Some(base)) => {
+    out.push_str("| Parameter set |");
+    for imp in IMPS {
+        let _ = write!(out, " {} |", imp.label());
+    }
+    out.push_str("\n|---------------|");
+    for imp in IMPS {
+        let _ = write!(out, "{}|", "-".repeat(imp.label().len() + 2));
+    }
+    out.push('\n');
+    for (set, row) in SETS.iter().zip(op) {
+        let _ = write!(out, "| {} |", set.label);
+        for (imp, estimate) in IMPS.iter().zip(row) {
+            let cell = match (set.runs(*imp), estimate, base) {
+                (false, _, _) => "–".to_string(),
+                (true, Some(e), Some(base)) => {
                     format!(
                         "{} ({})",
                         fmt_time(e.median),
                         fmt_ratio(e.median / base.median)
                     )
                 }
-                (Some(e), None) => fmt_time(e.median),
-                (None, _) => "not measured".to_string(),
+                (true, Some(e), None) => fmt_time(e.median),
+                (true, None, _) => "not measured".to_string(),
             };
             let _ = write!(out, " {cell} |");
         }
@@ -386,23 +672,30 @@ fn performance_table(results: &[Vec<Option<Estimate>>]) -> String {
     out
 }
 
-fn detail_table(results: &[Vec<Option<Estimate>>]) -> String {
+fn detail_table(results: &Results) -> String {
     let mut out = String::new();
-    out.push_str("| Operation | Algorithm | Median | 95% CI of median | Mean | Operations/s |\n");
-    out.push_str("|-----------|-----------|--------|------------------|------|--------------|\n");
-    for ((_, op_label), row) in OPS.iter().zip(results) {
-        for (alg, estimate) in ALGS.iter().zip(row) {
-            if let Some(e) = estimate {
-                let _ = writeln!(
-                    out,
-                    "| {op_label} | {} | {} | {} to {} | {} | {} |",
-                    alg.label,
-                    fmt_time(e.median),
-                    fmt_time(e.median_low),
-                    fmt_time(e.median_high),
-                    fmt_time(e.mean),
-                    fmt_rate(1e9 / e.median),
-                );
+    out.push_str(
+        "| Operation | Parameter set | Implementation | Median | 95% CI of median | Mean | Operations/s |\n",
+    );
+    out.push_str(
+        "|-----------|---------------|----------------|--------|------------------|------|--------------|\n",
+    );
+    for ((_, op_label), op) in OPS.iter().zip(results) {
+        for (set, row) in SETS.iter().zip(op) {
+            for (imp, estimate) in IMPS.iter().zip(row) {
+                if let Some(e) = estimate {
+                    let _ = writeln!(
+                        out,
+                        "| {op_label} | {} | {} | {} | {} to {} | {} | {} |",
+                        set.label,
+                        imp.label(),
+                        fmt_time(e.median),
+                        fmt_time(e.median_low),
+                        fmt_time(e.median_high),
+                        fmt_time(e.mean),
+                        fmt_rate(1e9 / e.median),
+                    );
+                }
             }
         }
     }
@@ -419,14 +712,21 @@ fn size_table(sizes: &[Sizes]) -> String {
         )
     };
     let mut out = String::new();
-    out.push_str("| Algorithm | Secret Key | Public Key | Signature | Public Key + Signature |\n");
-    out.push_str("|-----------|------------|------------|-----------|------------------------|\n");
-    for (alg, s) in ALGS.iter().zip(sizes) {
+    out.push_str(
+        "| Parameter set | Secret Key | Public Key | Signature | Public Key + Signature |\n",
+    );
+    out.push_str(
+        "|---------------|------------|------------|-----------|------------------------|\n",
+    );
+    for (set, s) in SETS.iter().zip(sizes) {
+        let secret_key = match (s.secret_key, base.secret_key) {
+            (Some(bytes), Some(base)) => cell(bytes, base),
+            _ => "–".to_string(),
+        };
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} |",
-            alg.label,
-            cell(s.secret_key, base.secret_key),
+            "| {} | {secret_key} | {} | {} | {} |",
+            set.label,
             cell(s.public_key, base.public_key),
             cell(s.signature, base.signature),
             cell(s.public_key + s.signature, base.public_key + base.signature),
@@ -435,10 +735,14 @@ fn size_table(sizes: &[Sizes]) -> String {
     out
 }
 
-fn report_markdown(results: &[Vec<Option<Estimate>>], sizes: &[Sizes]) -> String {
+fn report_markdown(results: &Results, sizes: &[Sizes]) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (warm_up, measurement) = durations();
     let ci = if is_ci() { " (`CI=true`)" } else { "" };
+    let qstate = locked_version(root, "qstate");
+    let ml_dsa = locked_version(root, "ml-dsa");
+    let slh_dsa = locked_version(root, "slh-dsa");
+    let sha2 = locked_version(root, "sha2");
 
     let mut out = String::new();
     out.push_str("# Benchmark Report: Post-Quantum Signatures vs secp256k1\n\n");
@@ -457,7 +761,12 @@ fn report_markdown(results: &[Vec<Option<Estimate>>], sizes: &[Sizes]) -> String
         git_state(root)
     );
     let _ = writeln!(out, "| libbitcoinpqc | {} |", submodule_commit(root));
+    let _ = writeln!(
+        out,
+        "| qstate | {qstate} (ml-dsa {ml_dsa}, slh-dsa {slh_dsa}, sha2 {sha2}) |"
+    );
     let _ = writeln!(out, "| CPU | {} |", cpu_name());
+    let _ = writeln!(out, "| CPU features | {} |", cpu_features());
     let _ = writeln!(out, "| OS | {} |", os_name());
     let _ = writeln!(out, "| Rust | {} |", command_line(root, "rustc", &["-V"]));
     let _ = writeln!(
@@ -471,33 +780,43 @@ fn report_markdown(results: &[Vec<Option<Estimate>>], sizes: &[Sizes]) -> String
 
     out.push_str("## Performance\n\n");
     out.push_str(
-        "Median time per operation through the Rust API. In parentheses: relative to secp256k1 \
-         (lower is better).\n\n",
+        "Median time per operation. In parentheses: relative to secp256k1 through libbitcoinpqc \
+         (lower is better). – : the implementation does not offer the parameter set.\n\n",
     );
-    out.push_str(&performance_table(results));
-    out.push('\n');
+    for ((_, op_label), op) in OPS.iter().zip(results) {
+        let _ = writeln!(out, "### {op_label}\n");
+        out.push_str(&performance_table(op));
+        out.push('\n');
+    }
+    out.push_str("### All estimates\n\n");
     out.push_str(&detail_table(results));
     out.push('\n');
 
     out.push_str("## Sizes\n\n");
     out.push_str(
-        "Bytes as the library encodes them, relative to secp256k1. Checked against generated keys \
-         and signatures on every run.\n\n",
+        "Bytes as FIPS 204, FIPS 205 and BIP 340 encode them, relative to secp256k1. Checked against \
+         generated keys and signatures on every run; where both implementations run a parameter \
+         set, their sizes must agree. – : qstate keeps a 32-byte seed, not an encoded secret \
+         key.\n\n",
     );
     out.push_str(&size_table(sizes));
     out.push('\n');
 
     out.push_str("## Method\n\n");
-    for line in [
-        "Every operation goes through the public Rust API: FFI call, buffer allocation, and zeroizing secret keys on drop.",
-        "Messages are random 32-byte sighashes, the input tapscript signs.",
-        "Signing rotates through 1,024 distinct messages. ML-DSA-44 signing is deterministic here, so a single message would repeat one rejection-loop count (mean 4.25 rounds, FIPS 204 Table 1) on every call.",
-        "Key generation rotates through 1,024 entropy buffers made before timing starts.",
-        "Verification rotates through distinct valid signatures (1,024; 16 for SLH-DSA).",
-        "The median is the headline number: it resists scheduler and frequency noise on a shared machine. The mean and the 95% confidence interval are in the detail table.",
-        "The confidence interval covers noise within this run only. Separate runs can differ by more (frequency scaling, other load), so compare algorithms within one report.",
-        "Single thread. CPU frequency scaling and core placement are not controlled.",
-    ] {
+    let lines = [
+        "libbitcoinpqc: this crate, the libbitcoinpqc C code through the public Rust API. Every timing includes the FFI call, buffer allocation, and zeroizing secret keys on drop.".to_string(),
+        format!("qstate (RustCrypto): qstate {qstate}'s single-algorithm suites, which run RustCrypto ml-dsa {ml_dsa} and slh-dsa {slh_dsa}. It is a second implementation of FIPS 204 and FIPS 205, and it also runs the parameter sets libbitcoinpqc does not implement. SLH-DSA rows cover the SHA2 sets, the family libbitcoinpqc uses."),
+        "Messages are random 32-byte sighashes, the input tapscript signs. qstate signs them inside a 31-byte domain-separation frame (see `tests/cross_implementation.rs`).".to_string(),
+        "Signing rotates through 1,024 distinct messages. libbitcoinpqc derives ML-DSA's rnd from the key and the message, so a single message would repeat one rejection-loop count (mean 4.25 rounds for ML-DSA-44, FIPS 204 Table 1) on every call. qstate draws rnd from the OS (hedged signing).".to_string(),
+        "libbitcoinpqc decodes and expands the encoded secret key in every signing call. qstate signs with a decoded key held in memory, in which RustCrypto keeps ML-DSA's expanded matrix.".to_string(),
+        "Key generation rotates through 1,024 inputs made before timing starts: entropy buffers for libbitcoinpqc, 32-byte seeds for qstate. qstate also derives the FIPS seeds with SHAKE256 and fingerprints the public key with SHA3-256.".to_string(),
+        "Verification rotates through distinct valid signatures (1,024; 16 for SLH-DSA) and starts from the encoded public key: libbitcoinpqc decodes it in every call, and qstate's `HybridPublicKey::from_bytes` (decoding plus a SHA3-256 fingerprint) runs inside the timed loop.".to_string(),
+        "Hash code differs. libbitcoinpqc compiles the portable C SHA-256 and SHAKE of the SPHINCS+ and Dilithium reference code. RustCrypto's sha2 uses SHA-NI for SHA-256 and AVX2 for SHA-512 when the CPU has them (CPU features above); its SHAKE is portable.".to_string(),
+        "The median is the headline number: it resists scheduler and frequency noise on a shared machine. The mean and the 95% confidence interval are in the full table.".to_string(),
+        "The confidence interval covers noise within this run only. Separate runs can differ by more (frequency scaling, other load), so compare algorithms within one report.".to_string(),
+        "Single thread. CPU frequency scaling and core placement are not controlled.".to_string(),
+    ];
+    for line in lines {
         let _ = writeln!(out, "- {line}");
     }
     out
@@ -668,4 +987,56 @@ fn utc_date() -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Versions of a package in Cargo.lock, comma-separated.
+fn locked_version(root: &Path, name: &str) -> String {
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
+    let entry = format!("name = \"{name}\"");
+    let mut versions = Vec::new();
+    let mut lines = lock.lines();
+    while let Some(line) = lines.next() {
+        if line == entry {
+            if let Some(version) = lines
+                .next()
+                .and_then(|l| l.strip_prefix("version = \""))
+                .and_then(|l| l.strip_suffix('"'))
+            {
+                versions.push(version);
+            }
+        }
+    }
+    if versions.is_empty() {
+        "unknown".to_string()
+    } else {
+        versions.join(", ")
+    }
+}
+
+/// The hash extensions RustCrypto's sha2 selects at runtime. libbitcoinpqc's C code uses none.
+fn cpu_features() -> String {
+    let yes = |present: bool| if present { "yes" } else { "no" };
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        format!(
+            "SHA-NI (SHA-256) {}, AVX2 (SHA-512) {}",
+            yes(has!("sha") && has!("sse4.1")),
+            yes(has!("avx2") && has!("bmi1") && has!("bmi2")),
+        )
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::is_aarch64_feature_detected as has;
+        format!(
+            "SHA2 extensions (SHA-256) {}, SHA3 extensions (SHA-512) {}",
+            yes(has!("sha2")),
+            yes(has!("sha3")),
+        )
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = yes;
+        format!("not checked on {}", std::env::consts::ARCH)
+    }
 }

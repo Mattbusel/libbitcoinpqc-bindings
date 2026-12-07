@@ -2,6 +2,8 @@
 
 Benchmarks for every algorithm the library supports: secp256k1 Schnorr (BIP 340), ML-DSA-44 and SLH-DSA-SHA2-128s. Each one gets key generation, signing and verification.
 
+Next to libbitcoinpqc, the report has a second implementation of the post-quantum algorithms: [qstate](https://crates.io/crates/qstate)'s single-algorithm suites, which run RustCrypto `ml-dsa` and `slh-dsa`. qstate also covers the parameter sets libbitcoinpqc does not implement (ML-DSA-65 and ML-DSA-87; SLH-DSA-SHA2 128f, 192s, 192f, 256s and 256f), so the report covers every ML-DSA and every SLH-DSA-SHA2 parameter set.
+
 The benchmark target needs the `bench` feature. Without it, `cargo bench` skips it.
 
 ## Running All Benchmarks
@@ -34,6 +36,13 @@ cargo bench --features bench -- ml_dsa_44
 cargo bench --features bench -- slh_dsa_sha2_128s
 ```
 
+### One implementation
+
+```
+cargo bench --features bench -- libbitcoinpqc
+cargo bench --features bench -- qstate
+```
+
 ## Running Operation-Specific Benchmarks
 
 ```
@@ -54,7 +63,7 @@ Key and signature sizes are checked against the library and printed on every run
 - Messages are 32-byte sighashes, the input tapscript signs.
 - Signing rotates through 1,024 distinct messages. ML-DSA signing is deterministic here, so one fixed message repeats one rejection-loop count on every call.
 - Key generation entropy is made before timing starts.
-- Verification rotates through distinct valid signatures.
+- Verification rotates through distinct valid signatures and starts from the encoded public key in both implementations.
 - The report shows the median, its 95% confidence interval, and the mean.
 
 ## CI / faster runs
